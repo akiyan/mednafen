@@ -119,6 +119,12 @@ namespace MDFN_IEN_SS
 
  MDFN_HIDE extern SH7095 CPU[2];	// for smpc.cpp
 
+#ifdef WANT_DEBUGGER
+ void SS_SetGDBHook(void (*hook)(uint32));
+ uint32 SS_GDBGetRegister(unsigned reg);
+ bool SS_GDBPeekByte(uint32 address, uint8& value);
+#endif
+
  MDFN_HIDE extern int32 SH7095_mem_timestamp;
 
  void SS_RequestMLExit(void);

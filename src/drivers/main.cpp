@@ -42,6 +42,8 @@
 #include <atomic>
 
 #include "input.h"
+#include "saturn-automation.h"
+#include "saturn-gdb.h"
 #include "Joystick.h"
 #include "video.h"
 #include "opengl.h"
@@ -65,6 +67,10 @@
 #include <mednafen/AtomicFIFO.h>
 
 static bool SuppressErrorPopups;	// Set from env variable "MEDNAFEN_NOPOPUPS"
+static SaturnAutomationOptions SaturnOptions;
+static bool SaturnBatch = false;
+static bool SaturnGDBStdio = false;
+static std::atomic<bool> SaturnAutomationError{false};
 
 static int StateFuzzTest = false;
 static int StateSLSTest = false;
@@ -431,6 +437,14 @@ static void HandleConsoleMadness(void)
 
 void Mednafen::MDFND_OutputNotice(MDFN_NoticeType t, const char* s) noexcept
 {
+ if(SaturnBatch || SaturnGDBStdio)
+ {
+  if(t == MDFN_NOTICE_ERROR)
+   SaturnAutomationError.store(true, std::memory_order_relaxed);
+  fprintf(stderr, "%s\n", s);
+  return;
+ }
+
  bool did_message_box = false;
 
  if(RemoteOn)
@@ -906,6 +920,17 @@ static bool DoArgs(int argc, char *argv[], char **filename)
 	 { "soundrecord", _("Record sound output to the specified filename in the MS WAV format."), 0,&soundrecfn, SUBSTYPE_STRING_ALLOC },
 	 { "qtrecord", _("Record video and audio output to the specified filename in the QuickTime format."), 0, &qtrecfn, SUBSTYPE_STRING_ALLOC }, // TODOC: Video recording done without filtering applied.
 
+	 #ifdef WANT_SS_EMU
+	 { "ss.batch-frames", "Run Saturn for this many frames without a window (first option).", 0, &SaturnOptions.frames, SUBSTYPE_STRING_ALLOC },
+	 { "ss.input-script", "Replay a Saturn gamepad input script in batch or GDB mode.", 0, &SaturnOptions.input, SUBSTYPE_STRING_ALLOC },
+	 { "ss.snapshot", "Write the final Saturn batch frame as a PNG.", 0, &SaturnOptions.snapshot, SUBSTYPE_STRING_ALLOC },
+	 { "ss.load-state", "Load a Saturn save state before batch or GDB execution.", 0, &SaturnOptions.load_state, SUBSTYPE_STRING_ALLOC },
+	 { "ss.save-state", "Write a save state at the end of a Saturn batch run.", 0, &SaturnOptions.save_state, SUBSTYPE_STRING_ALLOC },
+	 #if defined(WANT_DEBUGGER) && !defined(WIN32)
+	 { "ss.gdb-stdio", "Debug the Saturn master SH-2 over GDB stdio (first option).", &SaturnOptions.gdb, 0, 0 },
+	 #endif
+	 #endif
+
 	 { "remote", /*_("Enable remote mode with the specified stdout key(EXPERIMENTAL AND INCOMPLETE).")*/NULL, 0, &dummy_remote, SUBSTYPE_STRING_ALLOC },
 	 { "dump_settings_def", /*_("Dump settings definition data to specified file.")*/NULL, 0, &dsfn, SUBSTYPE_STRING_ALLOC },
 	 { "dump_modules_def", /*_("Dump modules definition data to specified file.")*/NULL, 0, &dmfn, SUBSTYPE_STRING_ALLOC },
@@ -964,6 +989,25 @@ static bool DoArgs(int argc, char *argv[], char **filename)
 	{
 	 if(!ParseArguments(argc - 1, &argv[1], MDFNArgs, filename))
 	  return false;
+
+	 if(SaturnBatch != !!SaturnOptions.frames || SaturnGDBStdio != !!SaturnOptions.gdb ||
+	    (SaturnBatch && SaturnGDBStdio))
+	 {
+	  MDFN_Notify(MDFN_NOTICE_ERROR, "Use either -ss.batch-frames or -ss.gdb-stdio as the first option.");
+	  return false;
+	 }
+	 if(!SaturnBatch && !SaturnGDBStdio &&
+	    (SaturnOptions.input || SaturnOptions.snapshot || SaturnOptions.load_state || SaturnOptions.save_state))
+	 {
+	  MDFN_Notify(MDFN_NOTICE_ERROR, "Saturn replay, snapshot and state options require batch or GDB mode.");
+	  return false;
+	 }
+	 if((SaturnBatch || SaturnGDBStdio) && (netconnect || loadcd ||
+	    (force_module_arg && strcmp(force_module_arg, "ss"))))
+	 {
+	  MDFN_Notify(MDFN_NOTICE_ERROR, "Saturn automation requires local media and the ss module.");
+	  return false;
+	 }
 
 	 if(dummy_remote)
 	 {
@@ -2216,6 +2260,24 @@ int main(int argc, char *argv[])
 	 return -1;
 	}
 	#endif
+	int gdb_fd = -1;
+	#ifdef WANT_SS_EMU
+	if(argc > 1)
+	{
+	 auto first_is = [&](const char* option)
+	 {
+	  const char* arg = argv[1];
+	  return arg[0] == '-' && !strcmp(arg + 1 + (arg[1] == '-'), option);
+	 };
+	 SaturnBatch = first_is("ss.batch-frames");
+	 SaturnGDBStdio = first_is("ss.gdb-stdio");
+	 if(SaturnGDBStdio && (gdb_fd = SaturnGDB::ReserveStdout()) < 0)
+	 {
+	  perror("Saturn GDB stdio (requires a POSIX build with the Saturn debugger)");
+	  return 1;
+	 }
+	}
+	#endif
 	// Place before calls to SDL_Init()
 	SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
 	#ifdef SDL_HINT_ALLOW_ALT_TAB_WHILE_GRABBED
@@ -2320,7 +2382,7 @@ int main(int argc, char *argv[])
 	}
 	#endif
 
-	if(SDL_Init(SDL_INIT_VIDEO)) /* SDL_INIT_VIDEO Needed for (joystick config) event processing? */
+	if(SDL_Init(SaturnBatch || SaturnGDBStdio ? 0 : SDL_INIT_VIDEO))
 	{
 	 MDFN_Notify(MDFN_NOTICE_ERROR, _("Could not initialize SDL: %s\n"), SDL_GetError());
 	 return -1;
@@ -2420,6 +2482,31 @@ int main(int argc, char *argv[])
 	 SaveSettings();
 	 MDFNI_Kill();
 	 return -1;
+	}
+
+	if(SaturnBatch || SaturnGDBStdio)
+	{
+	 bool ok = false;
+	 InstallSignalHandlers();
+	 #if defined(SIGPIPE) && !defined(WIN32)
+	 if(SaturnGDBStdio)
+	  signal(SIGPIPE, SIG_IGN);
+	 #endif
+	 try
+	 {
+	  ok = SaturnAutomation_Run(SaturnOptions, needie, qtrecfn, soundrecfn, which_medium, gdb_fd,
+	                            [] { return SignalSafeExitWanted || SaturnAutomationError.load(std::memory_order_relaxed); });
+	 }
+	 catch(const std::exception& e)
+	 {
+	  MDFND_OutputNotice(MDFN_NOTICE_ERROR, e.what());
+	 }
+	 RemoveSignalHandlers();
+	 SaveSettings();
+	 lockfs.reset();
+	 MDFNI_Kill();
+	 SDL_Quit();
+	 return ok && !SaturnAutomationError.load(std::memory_order_relaxed) ? 0 : 1;
 	}
 	//
 	//
@@ -2555,6 +2642,9 @@ static void UpdateSoundSync(int16 *Buffer, uint32 Count)
 
 void Mednafen::MDFND_MidSync(EmulateSpecStruct *espec, const unsigned flags)
 {
+ if(SaturnBatch || SaturnGDBStdio)
+  return;
+
  //printf("MidSync; flags=0x%08x --- SoundBufSize_DriverProcessed=0x%08x, SoundBufSize=0x%08x\n", flags, espec->SoundBufSize_DriverProcessed, espec->SoundBufSize);
  //
  if(MDFN_UNLIKELY(StateRCTest || StateFuzzTest))
@@ -2704,11 +2794,29 @@ static bool MDFND_Update(int WhichVideoBuffer, int16 *Buffer, int Count)
 
 void Mednafen::MDFND_SetStateStatus(StateStatusStruct *status) noexcept
 {
+ if(SaturnBatch || SaturnGDBStdio)
+ {
+  if(status)
+  {
+   delete[] status->gfx;
+   delete status;
+  }
+  return;
+ }
  SendCEvent(CEVT_SET_STATE_STATUS, status, NULL);
 }
 
 void Mednafen::MDFND_SetMovieStatus(StateStatusStruct *status) noexcept
 {
+ if(SaturnBatch || SaturnGDBStdio)
+ {
+  if(status)
+  {
+   delete[] status->gfx;
+   delete status;
+  }
+  return;
+ }
  SendCEvent(CEVT_SET_MOVIE_STATUS, status, NULL);
 }
 

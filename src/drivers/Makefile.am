@@ -19,6 +19,7 @@ libmdfnsdl_a_SOURCES += Joystick_DX5.cpp
 endif
 
 libmdfnsdl_a_SOURCES += TextEntry.cpp console.cpp cheat.cpp fps.cpp video-state.cpp remote.cpp rmdui.cpp
+libmdfnsdl_a_SOURCES += saturn-automation.cpp saturn-automation.h saturn-gdb.cpp saturn-gdb.h
 
 libmdfnsdl_a_SOURCES += opengl.cpp shader.cpp nongl.cpp nnx.cpp video.cpp
 

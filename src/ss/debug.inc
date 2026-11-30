@@ -57,6 +57,37 @@ static struct DBGS
  bool inss;
 } DBG;
 
+static void (*GDBHook)(uint32) = nullptr;
+
+void SS_SetGDBHook(void (*hook)(uint32))
+{
+ GDBHook = hook;
+}
+
+uint32 SS_GDBGetRegister(unsigned reg)
+{
+ static const unsigned system_regs[] = {
+  SH7095::GSREG_PC_ID, SH7095::GSREG_PR, SH7095::GSREG_GBR, SH7095::GSREG_VBR,
+  SH7095::GSREG_MACH, SH7095::GSREG_MACL, SH7095::GSREG_SR
+ };
+ const unsigned id = reg < 16 ? SH7095::GSREG_R0 + reg : system_regs[reg - 16];
+ return CPU[0].GetRegister(id, nullptr, 0);
+}
+
+bool SS_GDBPeekByte(uint32 address, uint8& value)
+{
+ address &= ~0x20000000U; // Also accept the cache-through alias.
+ if(address < 0x00100000)
+  value = ne16_rbo_be<uint8>(BIOSROM, address & 0x7FFFF);
+ else if(address >= 0x00200000 && address < 0x00300000)
+  value = ne16_rbo_be<uint8>(WorkRAML, address & 0xFFFFF);
+ else if(address >= 0x06000000 && address < 0x08000000)
+  value = ne16_rbo_be<uint8>(WorkRAMH, address & 0xFFFFF);
+ else
+  return false;
+ return true;
+}
+
 static MDFN_COLD MDFN_NOWARN_UNUSED void DBG_Break(void)
 {
  DBG.FoundBPoint = true;
@@ -456,6 +487,16 @@ static MDFN_COLD void DBG_CPUHandler(void)
 {
  const uint32 PC = CPU[which].GetRegister(SH7095::GSREG_PC_ID, NULL, 0);
 
+ if(GDBHook)
+ {
+  // Reset is handled by a pseudo-instruction before the BIOS entry is decoded.
+  constexpr uint32 reset_pending = ((1U << SH7095::PEX_POWERON) | (1U << SH7095::PEX_RESET))
+                                   << SH7095::EPENDING_PEXBITS_SHIFT;
+  if(which == 0 && !(CPU[which].Pipe_ID & reset_pending))
+   GDBHook(PC);
+  return;
+ }
+
  if(which != DBG.ActiveCPU)
  {
   DBG.CurPC[which] = PC;
@@ -517,7 +558,7 @@ static MDFN_COLD void DBG_CPUHandler(void)
 
 static MDFN_COLD bool DBG_NeedCPUHooks(void)
 {
- return DBG.BTEnabled || DBG.CPUHook || DBG.BreakPointsPC.size() || DBG.BreakPointsRead.size() || DBG.BreakPointsWrite.size();
+ return GDBHook || DBG.BTEnabled || DBG.CPUHook || DBG.BreakPointsPC.size() || DBG.BreakPointsRead.size() || DBG.BreakPointsWrite.size();
 }
 
 // TODO: Standard peek functions
